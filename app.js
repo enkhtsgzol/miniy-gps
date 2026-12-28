@@ -1,7 +1,7 @@
 /* Миний GPS — офлайн газрын зурагтай GPS веб апп */
 'use strict';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '2.1.0';
 const MONGOLIA_BOUNDS = [[87.7, 41.5], [119.95, 52.2]];
 const BASE = location.href.replace(/[#?].*$/, '').replace(/[^/]*$/, '');
 
@@ -124,8 +124,8 @@ function download(filename, text, type) {
 
 /* ---------------- Offline map data (PMTiles in IndexedDB) ---------------- */
 class BlobSource {
-  constructor(blob) { this.blob = blob; }
-  getKey() { return 'mongolia'; }
+  constructor(blob, key = 'mongolia') { this.blob = blob; this.key = key; }
+  getKey() { return this.key; }
   async getBytes(offset, length) {
     const data = await this.blob.slice(offset, offset + length).arrayBuffer();
     return { data };
@@ -250,11 +250,11 @@ async function initMap() {
     sources: {},
     layers: [],
   };
+  const protocol = new pmtiles.Protocol();
+  maplibregl.addProtocol('pmtiles', protocol.tile);
   if (blob) {
-    const protocol = new pmtiles.Protocol();
     const pm = new pmtiles.PMTiles(new BlobSource(blob));
     protocol.add(pm);
-    maplibregl.addProtocol('pmtiles', protocol.tile);
     style.sources.mn = {
       type: 'vector', url: 'pmtiles://mongolia',
       attribution: '© <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>, Protomaps',
@@ -263,6 +263,8 @@ async function initMap() {
   } else {
     style.layers = [{ id: 'bg', type: 'background', paint: { 'background-color': '#e8eef2' } }];
   }
+  style.layers = style.layers.slice();
+  if (window.prepareExtraSources) await window.prepareExtraSources(protocol, style).catch(e => console.warn(e));
 
   map = new maplibregl.Map({
     container: 'map', style, bounds: MONGOLIA_BOUNDS, maxZoom: 18, attributionControl: { compact: true },
@@ -279,6 +281,7 @@ async function initMap() {
     map.addSource('rec', { type: 'geojson', data: emptyFC() });
     map.addSource('measure', { type: 'geojson', data: emptyFC() });
     map.addSource('points', { type: 'geojson', data: emptyFC() });
+    map.addSource('goto', { type: 'geojson', data: emptyFC() });
 
     map.addLayer({ id: 'acc', type: 'fill', source: 'acc', paint: { 'fill-color': '#1f6feb', 'fill-opacity': 0.12 } });
     map.addLayer({ id: 'tracks', type: 'line', source: 'tracks', layout: { 'line-cap': 'round', 'line-join': 'round' },
@@ -289,15 +292,24 @@ async function initMap() {
       paint: { 'line-color': '#bf8700', 'line-width': 3, 'line-dasharray': [2, 1] } });
     map.addLayer({ id: 'measure-pt', type: 'circle', source: 'measure', filter: ['==', '$type', 'Point'],
       paint: { 'circle-radius': 5, 'circle-color': '#fff', 'circle-stroke-color': '#bf8700', 'circle-stroke-width': 2 } });
+    map.addSource('route', { type: 'geojson', data: emptyFC() });
+    map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ffffff', 'line-width': 9 } });
+    map.addLayer({ id: 'route', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#0969da', 'line-width': 6 } });
+    map.addLayer({ id: 'goto', type: 'line', source: 'goto', layout: { 'line-cap': 'round' },
+      paint: { 'line-color': '#0969da', 'line-width': 4, 'line-dasharray': [1, 1.5], 'line-opacity': 0.9 } });
     map.addLayer({ id: 'points', type: 'circle', source: 'points',
       paint: { 'circle-radius': 8, 'circle-color': '#d1242f', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
     map.addLayer({ id: 'points-label', type: 'symbol', source: 'points',
       layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Medium'], 'text-size': 13, 'text-offset': [0, 1.3], 'text-anchor': 'top' },
       paint: { 'text-color': '#7a1016', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } });
+    if (window.LAYERS_APPLY) window.LAYERS_APPLY();
     map.addLayer({ id: 'me', type: 'circle', source: 'me',
       paint: { 'circle-radius': 8, 'circle-color': '#1f6feb', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
 
     refreshPoints(); refreshTracks(); refreshRec(); updateMe();
+    if (window.onGotoPos) window.onGotoPos();
 
     map.on('click', 'points', (e) => {
       if (state.measure) return;
@@ -311,7 +323,12 @@ async function initMap() {
       if (state.measure) {
         state.measure.push([e.lngLat.lng, e.lngLat.lat]);
         refreshMeasure();
+        return;
       }
+      // Нэг дарахад: тэмдэг тавиад жижиг цэс (Очих / Хадгалах). Хадгалсан цэг дээр дарвал цэгийн цэс.
+      if (map.queryRenderedFeatures(e.point, { layers: ['points'] }).length) return;
+      if (longPressFired) { longPressFired = false; return; }
+      showMapMenu(e.lngLat.lng, e.lngLat.lat);
     });
   });
 
@@ -325,20 +342,42 @@ async function initMap() {
   }
 }
 
+let longPressFired = false;
 function setupLongPress() {
   let timer = null, startPt = null;
   const cancel = () => { clearTimeout(timer); timer = null; };
   map.on('touchstart', (e) => {
+    longPressFired = false;
     if (e.originalEvent.touches.length !== 1 || state.measure) return;
     startPt = e.point;
     const ll = e.lngLat;
-    timer = setTimeout(() => { timer = null; addPointAt(ll.lng, ll.lat); }, 650);
+    timer = setTimeout(() => { timer = null; longPressFired = true; addPointAt(ll.lng, ll.lat); }, 650);
   });
   map.on('touchmove', (e) => { if (timer && startPt && (Math.abs(e.point.x - startPt.x) > 8 || Math.abs(e.point.y - startPt.y) > 8)) cancel(); });
   map.on('touchend', cancel);
   map.on('touchcancel', cancel);
   map.on('movestart', (e) => { if (e.originalEvent) cancel(); });
   map.on('contextmenu', (e) => addPointAt(e.lngLat.lng, e.lngLat.lat)); // desktop right-click
+}
+
+// Газрын зураг дээр нэг дарахад гарах цэс: очих, цэг хадгалах
+let pickMarker = null;
+function clearPick() { if (pickMarker) { pickMarker.remove(); pickMarker = null; } }
+function showMapMenu(lon, lat) {
+  if (popup) popup.remove();
+  clearPick();
+  pickMarker = new maplibregl.Marker({ color: '#6e7781', scale: 0.8 }).setLngLat([lon, lat]).addTo(map);
+  const d = state.me ? `<div>Надаас шулуунаар: <b>${fmtDist(haversine([state.me.lon, state.me.lat], [lon, lat]))}</b></div>` : '';
+  const html = `<div class="muted small">${fmtCoord(lat, lon)}</div>${d}
+    <div class="row">
+      <button class="small primary" data-act="goto">➜ Очих</button>
+      <button class="small" data-act="save">📍 Цэг хадгалах</button>
+    </div>`;
+  const pp = popup = new maplibregl.Popup({ offset: [0, -30], closeButton: true }).setLngLat([lon, lat]).setHTML(html).addTo(map);
+  pp.on('close', () => { if (popup === pp) clearPick(); });
+  const el = pp.getElement();
+  el.querySelector('[data-act=goto]').onclick = () => { pp.remove(); clearPick(); window.startGotoAt(lon, lat); };
+  el.querySelector('[data-act=save]').onclick = () => { pp.remove(); clearPick(); addPointAt(lon, lat); };
 }
 
 /* ---------------- GPS ---------------- */
@@ -353,7 +392,7 @@ function startGPS() {
 
 function onPos(pos) {
   const c = pos.coords;
-  state.me = { lon: c.longitude, lat: c.latitude, acc: c.accuracy, alt: c.altitude, speed: c.speed, t: pos.timestamp };
+  state.me = { lon: c.longitude, lat: c.latitude, acc: c.accuracy, alt: c.altitude, speed: c.speed, heading: c.heading, t: pos.timestamp };
   $('coords').textContent = fmtCoord(c.latitude, c.longitude);
   let extra = `${dms(c.latitude, 'N', 'S')} ${dms(c.longitude, 'E', 'W')} · нарийвчлал ±${Math.round(c.accuracy)} м`;
   if (c.altitude != null) extra += ` · өндөр ${Math.round(c.altitude)} м`;
@@ -361,6 +400,7 @@ function onPos(pos) {
   updateMe();
   if (state.follow && map) map.easeTo({ center: [c.longitude, c.latitude], duration: 500 });
   if (state.rec) onRecPos(state.me);
+  if (window.onGotoPos) window.onGotoPos();
 }
 
 function updateMe() {
@@ -394,25 +434,33 @@ async function addPointAt(lon, lat, alt) {
   state.points.unshift(p);
   refreshPoints(); renderPoints();
   toast('Цэг хадгалагдлаа: ' + name);
+  if (window.fillPointElevation) window.fillPointElevation(p);
 }
 let popup;
 function showPointPopup(p) {
   if (popup) popup.remove();
+  clearPick();
   const distTxt = state.me ? `<div>Надаас: <b>${fmtDist(haversine([state.me.lon, state.me.lat], [p.lon, p.lat]))}</b></div>` : '';
   const html = `<div class="t"><b>${esc(p.name)}</b></div>
     <div class="muted small">${fmtCoord(p.lat, p.lon)}</div>${distTxt}
     <div class="muted small">${fmtDate(p.created)}</div>
+    ${window.pointPopupExtra ? window.pointPopupExtra(p) : ''}
     <div class="row">
+      <button class="small primary" data-act="goto">➜ Очих</button>
+      <button class="small" data-act="weather">🌤 Цаг агаар</button>
       <button class="small" data-act="copy">Хуулах</button>
       <button class="small" data-act="rename">Нэр</button>
       <button class="small danger" data-act="del">Устгах</button>
     </div>`;
   popup = new maplibregl.Popup({ offset: 12, closeButton: true }).setLngLat([p.lon, p.lat]).setHTML(html).addTo(map);
-  popup.getElement().querySelectorAll('button').forEach(b => b.onclick = () => pointAction(b.dataset.act, p.id));
+  popup.getElement().querySelectorAll('button[data-act]').forEach(b => b.onclick = () => pointAction(b.dataset.act, p.id));
+  if (window.bindPointPopupExtra) window.bindPointPopupExtra(popup.getElement(), p);
 }
 async function pointAction(act, id) {
   const p = state.points.find(x => x.id === id);
   if (!p) return;
+  if (act === 'goto') { if (popup) popup.remove(); closeSheets(); window.startGoto(id); return; }
+  if (act === 'weather') { if (popup) popup.remove(); window.openNatureFor(id); return; }
   if (act === 'copy') {
     const txt = `${p.name}: ${fmtCoord(p.lat, p.lon)}`;
     try { await navigator.clipboard.writeText(txt); toast('Хууллаа'); } catch (e) { toast(txt, 5000); }
@@ -422,6 +470,7 @@ async function pointAction(act, id) {
     p.name = n; await DB.put('points', p);
   } else if (act === 'del') {
     if (!await confirmBox(`"${p.name}" цэгийг устгах уу?`)) return;
+    if (window.gotoId && window.gotoId() === id) window.stopGoto();
     await DB.del('points', id);
     state.points = state.points.filter(x => x.id !== id);
     if (popup) popup.remove();
@@ -441,6 +490,8 @@ function renderPoints() {
     return `<div class="item"><div class="t">${esc(p.name)}</div>
       <div class="muted small">${fmtCoord(p.lat, p.lon)}${d}</div>
       <div class="row"><button class="small primary" data-act="go" data-id="${p.id}">Харах</button>
+      <button class="small" data-act="goto" data-id="${p.id}">➜ Очих</button>
+      <button class="small" data-act="weather" data-id="${p.id}">🌤 Цаг агаар</button>
       <button class="small" data-act="copy" data-id="${p.id}">Хуулах</button>
       <button class="small danger" data-act="del" data-id="${p.id}">Устгах</button></div></div>`;
   }).join('');
@@ -552,6 +603,8 @@ async function trackAction(act, id) {
     map.fitBounds(b, { padding: 60, maxZoom: 16 });
   } else if (act === 'hide') {
     state.shownTracks.delete(id); refreshTracks();
+  } else if (act === 'profile') {
+    window.showProfile(t);
   } else if (act === 'gpx') {
     download(t.name.replace(/[\\/:*?"<>|]/g, '_') + '.gpx', trackGPX(t), 'application/gpx+xml');
   } else if (act === 'del') {
@@ -571,6 +624,7 @@ function renderTracks() {
       <div class="muted small">${fmtDate(t.start)} · ${fmtDist(t.dist)} · ${fmtTime(t.end - t.start)}</div>
       <div class="row"><button class="small primary" data-act="show" data-id="${t.id}">Харах</button>
       ${shown ? `<button class="small" data-act="hide" data-id="${t.id}">Нуух</button>` : ''}
+      <button class="small" data-act="profile" data-id="${t.id}">⛰ Өндөр</button>
       <button class="small" data-act="gpx" data-id="${t.id}">GPX</button>
       <button class="small danger" data-act="del" data-id="${t.id}">Устгах</button></div></div>`;
   }).join('');
@@ -595,7 +649,7 @@ function toggleMeasure(on) {
 }
 
 /* ---------------- Sheets / settings ---------------- */
-function closeSheets() { ['sheet', 'settings', 'nature'].forEach(id => $(id).classList.add('hidden')); }
+function closeSheets() { ['sheet', 'settings', 'nature', 'sos', 'profile'].forEach(id => $(id).classList.add('hidden')); }
 async function updateMapStatus() {
   const meta = await DB.get('kv', 'mapmeta');
   let s;
@@ -607,6 +661,8 @@ async function updateMapStatus() {
     s += '<br><b>Анхаар:</b> Эхлээд Safari-ийн "Хуваалцах ⬆" › "Нүүр дэлгэцэнд нэмэх" хийж, нүүр дэлгэц дээрх апп-аас нээгээд татна уу. Safari дотор татсан зураг апп-д харагдахгүй.';
   }
   $('map-status').innerHTML = s;
+  if (window.updateRouteStatus) window.updateRouteStatus();
+  if (window.updateTerrainStatus) window.updateTerrainStatus();
   $('btn-delete-map').classList.toggle('hidden', !(meta && (meta.complete || (meta.done && meta.done.length))));
   if (navigator.storage && navigator.storage.estimate) {
     try {
@@ -616,7 +672,7 @@ async function updateMapStatus() {
   }
 }
 async function backup() {
-  const data = { app: 'miniigps', version: 1, exported: new Date().toISOString(), points: state.points, tracks: state.tracks };
+  const data = { app: 'miniigps', version: 1, exported: new Date().toISOString(), points: state.points, tracks: state.tracks, catches: (await DB.get('kv', 'catches')) || [] };
   download('miniigps-noots-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(data), 'application/json');
 }
 async function restore(file) {
@@ -626,6 +682,11 @@ async function restore(file) {
     let np = 0, nt = 0;
     for (const p of data.points || []) { if (!state.points.find(x => x.id === p.id)) { await DB.put('points', p); np++; } }
     for (const t of data.tracks || []) { if (!state.tracks.find(x => x.id === t.id)) { await DB.put('tracks', t); nt++; } }
+    if (data.catches && data.catches.length) {
+      const cur = (await DB.get('kv', 'catches')) || [];
+      data.catches.forEach(c => { if (!cur.find(x => x.id === c.id)) cur.push(c); });
+      await DB.put('kv', cur, 'catches');
+    }
     await loadPoints(); await loadTracks();
     refreshPoints(); renderPoints(); renderTracks(); updateMapStatus();
     toast(`Сэргээлээ: ${np} цэг, ${nt} зам`);
@@ -668,7 +729,7 @@ function bindUI() {
 }
 
 /* ---------------- Start ---------------- */
-(async function main() {
+window.addEventListener('DOMContentLoaded', async function main() {
   bindUI();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
   await loadPoints().catch(() => { });
@@ -676,4 +737,4 @@ function bindUI() {
   await initMap();
   startGPS();
   if (!hasMapData) { updateMapStatus(); $('settings').classList.remove('hidden'); }
-})();
+});

@@ -5,11 +5,20 @@ const N = {
   tab: 'weather',
   day: 0,            // 0 = өнөөдөр, 1 = маргааш ...
   loading: false,
+  place: null,       // null = миний байршил, эсвэл хадгалсан цэгийн id
 };
 const WEEKDAYS = ['Ням', 'Даваа', 'Мягмар', 'Лхагва', 'Пүрэв', 'Баасан', 'Бямба'];
 
 /* ---------- helpers ---------- */
 function nLoc() {
+  if (N.place) {
+    const p = state.points.find(x => x.id === N.place);
+    if (p) return { lat: p.lat, lon: p.lon, src: 'Цэг: ' + p.name, key: 'weather:' + p.id, fixed: true };
+    N.place = null;
+  }
+  const l = nLocMe(); l.key = 'weather'; return l;
+}
+function nLocMe() {
   if (state.me) return { lat: state.me.lat, lon: state.me.lon, src: 'Таны байршил' };
   if (map) { const c = map.getCenter(); return { lat: c.lat, lon: c.lng, src: 'Газрын зургийн төв (GPS олдоогүй)' }; }
   return { lat: 47.9185, lon: 106.9177, src: 'Улаанбаатар' };
@@ -41,31 +50,42 @@ function windDir(deg) {
 }
 
 /* ---------- weather fetch & cache ---------- */
-async function fetchWeather(force) {
-  const loc = nLoc();
-  const cached = await DB.get('kv', 'weather');
-  const fresh = cached && (Date.now() - cached.fetched < 60 * 60 * 1000) &&
+async function fetchWeather(force, loc = nLoc(), silent = false, maxAgeMin = 60) {
+  const cached = await DB.get('kv', loc.key);
+  const fresh = cached && (Date.now() - cached.fetched < maxAgeMin * 60 * 1000) &&
     haversine([cached.lon, cached.lat], [loc.lon, loc.lat]) < 25000;
   if (!force && fresh) return;
   if (!navigator.onLine) { if (force) toast('Интернэт алга. Сүүлд татсан мэдээг харуулж байна.'); return; }
-  N.loading = true; renderNature();
+  if (!silent) { N.loading = true; renderNature(); }
   const params = new URLSearchParams({
-    latitude: loc.lat.toFixed(4), longitude: loc.lon.toFixed(4), timezone: 'auto', forecast_days: '7', past_days: '1',
+    latitude: loc.lat.toFixed(4), longitude: loc.lon.toFixed(4), timezone: 'auto', forecast_days: '7', past_days: '7',
     wind_speed_unit: 'ms',
     current: 'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl,precipitation',
-    hourly: 'temperature_2m,precipitation,snowfall,precipitation_probability,weather_code,wind_speed_10m,pressure_msl',
+    hourly: 'temperature_2m,precipitation,snowfall,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl',
     daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,rain_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant',
   });
   try {
     const r = await fetch('https://api.open-meteo.com/v1/forecast?' + params);
     const data = await r.json();
     if (!r.ok || data.error) throw new Error(data.reason || ('HTTP ' + r.status));
-    await DB.put('kv', { lat: loc.lat, lon: loc.lon, fetched: Date.now(), data }, 'weather');
+    await DB.put('kv', { lat: loc.lat, lon: loc.lon, fetched: Date.now(), data }, loc.key);
   } catch (e) {
-    toast('Цаг агаар татаж чадсангүй: ' + e.message, 4000);
+    if (!silent) toast('Цаг агаар татаж чадсангүй: ' + e.message, 4000);
   } finally {
-    N.loading = false;
+    if (!silent) N.loading = false;
   }
+}
+
+// Интернэттэй үед бүх хадгалсан цэгийн мэдээг урьдчилан татаж хадгална (офлайн үед харахад)
+let prefetching = false;
+async function prefetchPoints() {
+  if (prefetching || !navigator.onLine) return;
+  prefetching = true;
+  try {
+    for (const p of state.points.slice(0, 50)) {
+      await fetchWeather(false, { lat: p.lat, lon: p.lon, key: 'weather:' + p.id }, true, 180);
+    }
+  } finally { prefetching = false; }
 }
 
 // Open-Meteo returns local times like "2026-12-19T14:00" for the place (timezone=auto)
@@ -102,7 +122,7 @@ function renderWeather(el, rec) {
   const ageMin = Math.round((Date.now() - rec.fetched) / 60000);
   const age = ageMin < 60 ? ageMin + ' мин' : ageMin < 2880 ? Math.round(ageMin / 60) + ' цаг' : Math.round(ageMin / 1440) + ' хоног';
   const loc = nLoc();
-  const far = haversine([rec.lon, rec.lat], [loc.lon, loc.lat]);
+  const far = loc.fixed ? 0 : haversine([rec.lon, rec.lat], [loc.lon, loc.lat]);
   const pt = pressureTrend(d);
   const [cIc, cTx] = wmo(c.weather_code);
 
@@ -187,7 +207,7 @@ function renderAstro(el) {
 }
 
 /* ---------- solunar / fish activity ---------- */
-function solunarDay(d0, lat, lon) {
+function solunarDay(d0, lat, lon, wx, water) {
   const noon = new Date(d0.getTime() + 12 * 3600000), off = utcOff(noon);
   const sun = SunCalc.getTimes(noon, lat, lon, 0, off);
   const moon = SunCalc.getMoonTimes(noon, lat, lon, off);
@@ -215,11 +235,10 @@ function solunarDay(d0, lat, lon) {
   periods.forEach(p => sunEv.forEach(s => { const dm = Math.abs(p.c - s) / 60000; if (dm <= 60) { overlap = Math.max(overlap, p.type === 'major' ? 1 : 0.6); p.sunBoost = true; } }));
   // Сар дэлхийд ойр (перигей) үед бага зэрэг нэмэгдэнэ
   const perigee = Math.max(0, Math.min(1, (385000 - dist) / 28000));
-  const score = 0.6 * phaseScore + 0.25 * overlap + 0.15 * perigee;
-  const rating = score >= 0.75 ? [4, 'Маш сайн'] : score >= 0.5 ? [3, 'Сайн'] : score >= 0.25 ? [2, 'Дунд'] : [1, 'Сул'];
+  const solScore = 0.6 * phaseScore + 0.25 * overlap + 0.15 * perigee;
 
-  // 15 минут тутмын идэвхийн муруй
-  const slots = [];
+  // 15 минут тутмын идэвхийн муруй (сар, нар) × цаг агаарын нөлөө
+  const slots = [], wf = [], solSlots = [];
   for (let i = 0; i < 96; i++) {
     const t = d0.getTime() + i * 15 * 60000 + 7.5 * 60000;
     let v = 0.08;
@@ -228,43 +247,222 @@ function solunarDay(d0, lat, lon) {
       const x = (t - p.c) / 60000; v = Math.max(v, w * Math.exp(-(x * x) / (2 * sig * sig)) * (p.sunBoost ? 1.15 : 1));
     });
     sunEv.forEach(s => { const x = (t - s) / 60000; v = Math.max(v, 0.4 * Math.exp(-(x * x) / (2 * 45 * 45))); });
-    slots.push(Math.min(1, v * (0.55 + 0.45 * phaseScore)));
+    v = Math.min(1, v * (0.55 + 0.45 * phaseScore));
+    solSlots.push(v);
+    const w = wx ? weatherFactor(wx, t, water) : null;
+    wf.push(w);
+    slots.push(w ? Math.min(1, v * w.f) : v);
   }
-  return { periods: periods.filter(p => p.e > d0 && p.s < new Date(d0.getTime() + 86400000)), rating, score, slots, sun, ill, phaseScore };
+  // Өдрийн үнэлгээ: цаг агаарын мэдээ байвал түүний дундаж нөлөөг нэмнэ
+  const ws = wf.filter(Boolean);
+  const avgW = ws.length >= 24 ? ws.reduce((a, w) => a + w.f, 0) / ws.length : null;
+  const score = avgW == null ? solScore : Math.max(0, Math.min(1, solScore + (avgW - 1) * 0.9));
+  const rating = score >= 0.75 ? [4, 'Маш сайн'] : score >= 0.5 ? [3, 'Сайн'] : score >= 0.25 ? [2, 'Дунд'] : [1, 'Сул'];
+  return { periods: periods.filter(p => p.e > d0 && p.s < new Date(d0.getTime() + 86400000)), rating, score, solScore, avgW, slots, solSlots, wf, sun, ill, phaseScore };
 }
 
-function renderFish(el) {
-  const { lat, lon } = nLoc();
+/* ---------- цаг агаарын нөлөө (Open-Meteo-ийн хадгалсан цагийн мэдээгээр) ---------- */
+function wxIndex(data) {
+  if (data._idx) return data._idx;
+  const H = data.hourly, off = data.utc_offset_seconds || 0;
+  data._idx = H.time.map(s => wTime(s, off).getTime());
+  return data._idx;
+}
+function weatherFactor(data, t, water) {
+  const H = data.hourly; if (!H || !H.pressure_msl) return null;
+  const T = wxIndex(data);
+  if (t < T[0] || t > T[T.length - 1] + 3600000) return null;
+  let i = 0; while (i < T.length - 1 && T[i + 1] <= t) i++;
+  const val = (arr, k) => (k >= 0 && k < arr.length ? arr[k] : null);
+  const p = val(H.pressure_msl, i), p3 = val(H.pressure_msl, i - 3);
+  const pr = val(H.precipitation, i) || 0, sn = val(H.snowfall, i) || 0, code = val(H.weather_code, i);
+  const temp = val(H.temperature_2m, i), t24 = val(H.temperature_2m, i - 24);
+  let prNext = 0; for (let k = 1; k <= 3; k++) prNext += val(H.precipitation, i + k) || 0;
+  let f = 1; const why = [];
+  if (p != null && p3 != null) {
+    const d = p - p3;
+    if (d <= -1.5) { f += 0.25; why.push('p--'); } else if (d <= -0.5) { f += 0.12; why.push('p-'); }
+    else if (d >= 1.5) { f -= 0.25; why.push('p++'); } else if (d >= 0.5) { f -= 0.1; why.push('p+'); }
+  }
+  if (code >= 95) { f -= 0.35; why.push('storm'); }
+  else if (sn >= 0.2) { f -= 0.15; why.push('snow'); }
+  else if (pr >= 4) { f -= 0.3; why.push('rain++'); }
+  else if (pr >= 1) { f -= 0.08; why.push('rain+'); }
+  else if (pr >= 0.1) { f += 0.05; why.push('rain'); }
+  else if (prNext >= 0.3) { f += 0.1; why.push('prerain'); }
+  if (temp != null && t24 != null && temp - t24 <= -6) { f -= 0.15; why.push('cold'); }
+  if (temp != null && temp >= 30) { f -= 0.1; why.push('hot'); }
+  if (temp != null && temp <= -25) { f -= 0.1; why.push('frost'); }
+  const ws = val(H.wind_speed_10m, i), wd = H.wind_direction_10m ? val(H.wind_direction_10m, i) : null;
+  if (ws != null) {
+    if (ws >= 10) { f -= 0.12; why.push('wind++'); }
+    else if (ws >= 2 && ws < 6) { f += 0.05; why.push('ripple'); }
+    else if (ws < 1) { why.push('calm'); }
+  }
+  if (wd != null && ws != null && ws >= 2) { // ардын туршлага: зүүн салхинд муу, баруун/өмнөд салхинд сайн
+    if (wd >= 45 && wd < 135) { f -= 0.05; why.push('east'); }
+    else if (wd >= 180 && wd < 300) { f += 0.03; why.push('westsouth'); }
+  }
+  if (water) { f += water.adj; water.why.forEach(k => why.push(k)); }
+  return { f: Math.max(0.45, Math.min(1.4, f)), why, p, temp, pr, sn, ws, wd };
+}
+const WHY = {
+  'p--': ['📉', 'Даралт хурдан буурч байна — фронтын өмнө загас идэвхжинэ', 1],
+  'p-': ['↘️', 'Даралт аажим буурч байна — сайн', 1],
+  'p++': ['📈', 'Даралт хурдан өсөж байна (хүйтэн фронт) — сул', -1],
+  'p+': ['↗️', 'Даралт өсөж байна — бага зэрэг сулруулна', -1],
+  'storm': ['⛈', 'Аянга цахилгаантай — аюултай, загас идэхгүй', -1],
+  'snow': ['🌨', 'Цас орж байна — идэвх буурна', -1],
+  'rain++': ['🌧', 'Их бороо — ус булингартаж идэвх буурна', -1],
+  'rain+': ['🌦', 'Дунд зэргийн бороо — бага зэрэг буурна', -1],
+  'rain': ['💧', 'Бага бороо — загас идэвхтэй байх нь элбэг', 1],
+  'prerain': ['☁️', 'Бороо орохын өмнөх үе — сайн', 1],
+  'cold': ['🥶', 'Өчигдрөөс 6°+ хүйтэрсэн — идэвх буурна', -1],
+  'hot': ['🥵', 'Хэт халуун (30°+) — үд дунд сул', -1],
+  'frost': ['❄️', 'Маш хүйтэн (−25°-аас доош) — идэвх буурна', -1],
+  'wind++': ['💨', 'Хүчтэй салхи (10+ м/с) — загасчлахад хүнд, идэвх буурна', -1],
+  'ripple': ['🌬', 'Сул салхи (2–6 м/с) — усны гадарга хуниралдаж сайн', 1],
+  'calm': ['🪞', 'Салхигүй тогтуун', 0],
+  'east': ['🧭', 'Зүүн салхи — ардын туршлагаар загас муу иддэг', -1],
+  'westsouth': ['🧭', 'Баруун/өмнөд салхи — ардын туршлагаар сайн', 1],
+  'w-icecover': ['🧊', 'Мөс тогтсон байх магадлалтай — мөсөн доорх загас удаан', -1],
+  'w-ice': ['🧊', 'Ус маш хүйтэн (4°-аас доош) — загас удаан', -1],
+  'w-cool': ['💧', 'Ус сэрүүн (4–10°) — идэвх дунд', -1],
+  'w-good': ['🐟', 'Усны температур тохиромжтой (10–22°)', 1],
+  'w-warm': ['🌡', 'Ус халуун (25°-аас дээш) — хүчилтөрөгч багасна', -1],
+  'do-low': ['⚠️', 'Хүчилтөрөгч бага (5 мг/л-ээс доош) — загас сул', -1],
+};
+
+// Усны температур (хэрэглэгч өөрөө оруулна) ба хүчилтөрөгч (онолын ханалт, өндрийн засвартай)
+function doSat(tw, elevM) { // мг/л, Benson & Krause (1984), цэвэр ус
+  const T = tw + 273.15;
+  const lnC = -139.34411 + 1.575701e5 / T - 6.642308e7 / T ** 2 + 1.2438e10 / T ** 3 - 8.621949e11 / T ** 4;
+  return Math.exp(lnC) * Math.exp(-(elevM || 0) / 8434); // агаарын даралтын засвар
+}
+function waterEffect(w, elev) {
+  if (!w) return null;
+  const why = []; let adj = 0;
+  const t = w.temp, d = doSat(t, elev);
+  if (w.ice) { adj -= 0.12; why.push('w-icecover'); }
+  else if (t < 4) { adj -= 0.15; why.push('w-ice'); } else if (t < 10) { adj -= 0.05; why.push('w-cool'); }
+  else if (t <= 22) { adj += 0.05; why.push('w-good'); } else if (t >= 25) { adj -= 0.1; why.push('w-warm'); }
+  if (d < 5) { adj -= 0.15; why.push('do-low'); }
+  return { adj, why, temp: t, do: d };
+}
+const WATER_MAX_AGE = 3 * 86400000;
+// Усны температурыг агаарын 7 хоногийн дундаж температураас ойролцоогоор тооцоолно (нуур, голын гадаргын ус)
+function estWater(wx, t) {
+  if (!wx || !wx.hourly || !wx.hourly.temperature_2m) return null;
+  const T = wxIndex(wx), A = wx.hourly.temperature_2m;
+  let sum = 0, n = 0;
+  for (let i = 0; i < T.length; i++) if (T[i] <= t && T[i] > t - 7 * 86400000 && A[i] != null) { sum += A[i]; n++; }
+  if (n < 72) return null; // 3 хоногоос бага өгөгдөл
+  const mean = sum / n;
+  if (mean <= -2) return { temp: 2, ice: true, est: true, mean, days: n / 24 };
+  return { temp: Math.max(0.5, Math.min(28, 3 + 0.8 * mean)), ice: false, est: true, mean, days: n / 24 };
+}
+function compass16(d) { return ['Х', 'ХХЗ', 'ЗХ', 'ЗХЗ', 'З', 'ЗӨЗ', 'ЗӨ', 'ӨӨЗ', 'Ө', 'ӨӨБ', 'БӨ', 'БӨБ', 'Б', 'БХБ', 'БХ', 'ХХБ'][Math.round(d / 22.5) % 16]; }
+
+async function renderFish(el) {
+  const loc = nLoc(), { lat, lon } = loc;
+  const rec = await DB.get('kv', loc.key).catch(() => null);
+  const wx = rec && rec.data && rec.data.hourly ? rec.data : null;
+  const elev = rec && rec.data && rec.data.elevation != null ? rec.data.elevation : null;
+  const wrec = await DB.get('kv', 'water:' + loc.key).catch(() => null);
+  const wFresh = wrec && (Date.now() - wrec.t < WATER_MAX_AGE) ? wrec : null;
   const d0 = dayStart(N.day);
-  const s = solunarDay(d0, lat, lon);
+  const waterFor = (dd) => { const w = wFresh || estWater(wx, dd.getTime() + 12 * 3600000); return w ? waterEffect(w, elev ?? 1300) : null; };
+  const wNow = wFresh || estWater(wx, N.day === 0 ? Date.now() : d0.getTime() + 12 * 3600000);
+  const water = wNow ? Object.assign(waterEffect(wNow, elev ?? 1300), { src: wNow }) : null;
+  const s = solunarDay(d0, lat, lon, wx, water);
   const [mIc, mTx] = moonPhaseInfo(s.ill.phase);
   const stars = '★'.repeat(s.rating[0]) + '☆'.repeat(4 - s.rating[0]);
   const nowPct = N.day === 0 ? ((Date.now() - d0) / 86400000) * 100 : -1;
-  const bars = s.slots.map(v => `<div class="f-bar" style="height:${Math.round(8 + v * 92)}%;background:${v > 0.7 ? '#1a7f37' : v > 0.4 ? '#4ac26b' : '#aceebb'}"></div>`).join('');
+  const bars = s.slots.map((v, i) => {
+    const sol = s.solSlots[i];
+    return `<div class="f-bar" style="height:${Math.round(8 + v * 92)}%;background:${v > 0.7 ? '#1a7f37' : v > 0.4 ? '#4ac26b' : '#aceebb'}">${s.wf[i] && Math.abs(v - sol) > 0.03 ? `<i class="f-sol" style="bottom:${Math.round((8 + sol * 92) / (8 + v * 92) * 100)}%"></i>` : ''}</div>`;
+  }).join('');
+  // 3 цаг тутмын цаг агаарын дүрс
+  let icons = '';
+  if (s.wf.some(Boolean)) {
+    icons = '<div class="f-wx">' + [0, 12, 24, 36, 48, 60, 72, 84].map(k => {
+      const w = s.wf[k + 6]; if (!w) return '<span></span>';
+      const ic = w.why.includes('storm') ? '⛈' : w.sn >= 0.2 ? '🌨' : w.pr >= 1 ? '🌧' : w.pr >= 0.1 ? '💧' : '';
+      return `<span>${ic}<br><small>${w.temp != null ? Math.round(w.temp) + '°' : ''}</small></span>`;
+    }).join('') + '</div>';
+  }
+  // энэ өдрийн цаг агаарын шалтгаанууд
+  const cnt = {}; s.wf.forEach(w => w && w.why.forEach(k => cnt[k] = (cnt[k] || 0) + 1));
+  const reasons = Object.keys(cnt).filter(k => cnt[k] >= 4).sort((a, b) => cnt[b] - cnt[a]).slice(0, 4);
+  let wxBox;
+  if (!wx) wxBox = `<div class="w-press small">ℹ️ Цаг агаарын мэдээ татаагүй тул зөвхөн сар, нарны тооцоо. Интернэттэй үед "Цаг агаар" табыг нээвэл даралт, бороо, температур нэмэгдэж тооцогдоно.</div>`;
+  else if (s.avgW == null) wxBox = `<div class="w-press small">ℹ️ Энэ өдрийн цаг агаарын урьдчилсан мэдээ байхгүй (7 хоногоос хэтэрсэн) тул зөвхөн сар, нарны тооцоо.</div>`;
+  else {
+    const pct = Math.round((s.avgW - 1) * 100);
+    wxBox = `<div class="w-press"><b>🌦 Цаг агаарын нөлөө: ${pct > 2 ? '+' + pct + '% (сайжруулж байна)' : pct < -2 ? pct + '% (сулруулж байна)' : 'бараг нөлөөгүй'}</b>
+      ${reasons.length ? '<div class="small">' + reasons.map(k => `${WHY[k][0]} ${WHY[k][1]}`).join('<br>') + '</div>' : '<div class="small">Тогтвортой цаг агаар</div>'}
+      <div class="muted small">Сар·нарын оноо ${'★'.repeat(s.solScore >= 0.75 ? 4 : s.solScore >= 0.5 ? 3 : s.solScore >= 0.25 ? 2 : 1)} → цаг агаартай нийлээд ${stars}</div></div>`;
+  }
+
+  // Салхины мэдээ: өдрийн 3 цаг тутам
+  let windBox = '';
+  if (wx && wx.hourly.wind_speed_10m) {
+    const cells = [0, 3, 6, 9, 12, 15, 18, 21].map(hh => {
+      const w = weatherFactor(wx, d0.getTime() + hh * 3600000 + 1);
+      if (!w || w.ws == null) return '<span></span>';
+      const arrow = w.wd != null ? `<span style="display:inline-block;transform:rotate(${w.wd + 180}deg)">↑</span>` : '';
+      return `<span><small>${String(hh).padStart(2, '0')}</small><br>${arrow}<br><b>${w.ws.toFixed(0)}</b><br><small>${w.wd != null ? compass16(w.wd) : ''}</small></span>`;
+    }).join('');
+    windBox = `<h3>🌬 Салхи (м/с, сум = салхи үлээх чиг)</h3><div class="f-wind">${cells}</div>
+      <div class="muted small">Х — хойд, З — зүүн, Ө — өмнөд, Б — баруун зүгээс үлээх салхи</div>`;
+  }
 
   // 7 хоногийн тойм
   const week = [];
-  for (let i = 0; i < 7; i++) { const dd = dayStart(N.day + i); week.push({ d: dd, r: solunarDay(dd, lat, lon).rating }); }
+  for (let i = 0; i < 7; i++) { const dd = dayStart(N.day + i); const r = solunarDay(dd, lat, lon, wx, waterFor(dd)); week.push({ d: dd, r: r.rating, w: r.avgW != null }); }
 
   el.innerHTML = `${dayNav()}
     <div class="f-rating"><span class="f-stars">${stars}</span> <b>${s.rating[1]}</b> өдөр
       <div class="muted small">${mIc} ${mTx} · Нар мандах ${hm(s.sun.sunrise)}, шингэх ${hm(s.sun.sunset)}</div></div>
     <div class="f-chart">${bars}${nowPct >= 0 ? `<div class="f-now" style="left:${nowPct}%"></div>` : ''}</div>
+    ${icons}
     <div class="f-axis"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
+    ${s.wf.some(Boolean) ? '<div class="muted small">Ногоон багана = сар, нар, цаг агаарыг нийлүүлсэн идэвх. Хар зураас = зөвхөн сар, нарны идэвх.</div>' : ''}
+    ${wxBox}
+    ${windBox}
+    <h3>💧 Ус</h3>
+    <div class="w-press">
+      ${water ? `<div>🌡 Усны температур: <b>${water.src.est ? '≈ ' : ''}${water.temp.toFixed(1)} °C</b>${water.src.ice ? ' 🧊 мөсөн доор' : ''}</div>
+      <div class="muted small">${water.src.est ? `Сүүлийн ${Math.round(water.src.days)} хоногийн агаарын дундаж ${water.src.mean.toFixed(1)}°-аас тооцоолсон ойролцоо утга` : `Таны хэмжсэн утга · ${fmtDate(water.src.t)}`}</div>
+      <div>🫧 Усан дахь хүчилтөрөгч: <b>${water.do.toFixed(1)} мг/л</b>${water.do < 5 ? ' — бага' : water.do >= 8 ? ' — хангалттай' : ' — дунд'}</div>
+      <div class="muted small">Ханасан үеийн онолын хэмжээ, ${Math.round(elev ?? 1300)} м өндөрт. Мөсөн доор удаан хаагдсан, ургамал ихтэй усанд бодит хэмжээ бага байж болно.</div>`
+      : '<div class="muted small">Усны температурыг тооцоолохын тулд интернэттэй үед "Цаг агаар" табыг нээж мэдээ татна уу.</div>'}
+      <details ${wrec ? 'open' : ''}><summary class="small">Хэмжсэн утгаа оруулах (заавал биш)</summary>
+      <div class="row" style="align-items:center">
+        <input id="wt-in" type="number" inputmode="decimal" step="0.5" placeholder="°C" value="${wrec ? wrec.temp : ''}" style="width:80px;font-size:16px;padding:6px;border:1px solid #d0d7de;border-radius:8px">
+        <button id="wt-save" class="small primary">Хадгалах</button>${wrec ? '<button id="wt-clear" class="small">Арилгах</button>' : ''}</div>
+      ${wrec && !wFresh ? '<div class="small">⚠️ Хэмжсэн утга 3 хоногоос хуучин тул тооцоолсон утгыг ашиглаж байна.</div>' : ''}
+      </details>
+    </div>
     <h3>Идэвхтэй үеүд</h3>
-    ${s.periods.length ? s.periods.map(p => `<div class="f-per ${p.type}">
-      <b>${p.type === 'major' ? 'Гол үе' : 'Туслах үе'}</b> ${hm(p.s)} – ${hm(p.e)}
-      <span class="muted small">· ${p.label}${p.sunBoost ? ' · ☀️ нартай давхцсан' : ''}</span></div>`).join('') : '<div class="muted">Энэ өдөр тодорхой үе алга</div>'}
+    ${s.periods.length ? s.periods.map(p => {
+      const w = wx ? weatherFactor(wx, p.c.getTime(), water) : null;
+      const tag = w ? (w.f >= 1.08 ? ' · 🌦 цаг агаар сайжруулна' : w.f <= 0.9 ? ' · 🌦 цаг агаар сулруулна' : '') : '';
+      return `<div class="f-per ${p.type}"><b>${p.type === 'major' ? 'Гол үе' : 'Туслах үе'}</b> ${hm(p.s)} – ${hm(p.e)}
+      <span class="muted small">· ${p.label}${p.sunBoost ? ' · ☀️ нартай давхцсан' : ''}${tag}</span></div>`;
+    }).join('') : '<div class="muted">Энэ өдөр тодорхой үе алга</div>'}
     <h3>Ойрын 7 хоног</h3>
-    <div class="f-week">${week.map(w => `<div><div class="small">${WEEKDAYS[w.d.getDay()].slice(0, 2)} ${w.d.getDate()}</div><div class="f-stars">${'★'.repeat(w.r[0])}</div></div>`).join('')}</div>
-    <div id="f-press"></div>
-    <p class="muted small">Garmin-ий "Hunt & Fish"-тэй ижил solunar онолоор интернэтгүй тооцоолно: <b>гол үе</b> (≈2 цаг) нь сар тэнгэрийн оройн болон доод цэгт байх үе,
-    <b>туслах үе</b> (≈1 цаг) нь сар мандах, шингэх үе. Шинэ болон тэргэл сарын үед, мөн нар мандах/шингэхтэй давхцахад хамгийн сайн. Энэ бол ерөнхий баримжаа; ус, улирал, загасны төрлөөс хамаарна.</p>`;
+    <div class="f-week">${week.map(w => `<div><div class="small">${WEEKDAYS[w.d.getDay()].slice(0, 2)} ${w.d.getDate()}</div><div class="f-stars">${'★'.repeat(w.r[0])}</div>${w.w ? '<div class="muted small">🌦</div>' : ''}</div>`).join('')}</div>
+    <p class="muted small">Тооцоолол: Garmin "Hunt & Fish"-тэй ижил solunar (сар тэнгэрийн орой/доод цэг = <b>гол үе</b> ≈2 цаг, сар мандах/шингэх = <b>туслах үе</b> ≈1 цаг, шинэ/тэргэл сар, нар мандах/шингэхтэй давхцал) дээр цаг агаарын нөлөөг нэмсэн:
+    даралт буурах, бороо орохын өмнөх үе, бага бороо → сайжруулна; даралт огцом өсөх (хүйтэн фронт), их бороо, аянга, цас, огцом хүйтрэлт, хэт халуун → сулруулна.
+    Энэ бол загасчдын түгээмэл туршлагад суурилсан ерөнхий баримжаа; ус, улирал, загасны төрлөөс хамаарна.</p>`;
   bindDayNav();
-  DB.get('kv', 'weather').then(rec => {
-    const pt = rec && pressureTrend(rec.data);
-    if (pt && N.day === 0 && $('f-press')) $('f-press').innerHTML = `<div class="w-press">🎣 Даралт ${Math.round(pt.p)} гПа, ${pt.txt}<br><span class="small">${pt.fish}</span></div>`;
-  });
+  $('wt-save').onclick = async () => {
+    const v = parseFloat(String($('wt-in').value).replace(',', '.'));
+    if (isNaN(v) || v < -2 || v > 40) { toast('−2…40 °C хооронд тоо оруулна уу'); return; }
+    await DB.put('kv', { temp: v, t: Date.now() }, 'water:' + nLoc().key); toast('Усны температур хадгалагдлаа'); renderNature();
+  };
+  if ($('wt-clear')) $('wt-clear').onclick = async () => { await DB.del('kv', 'water:' + nLoc().key); renderNature(); };
 }
 
 /* ---------- day navigation ---------- */
@@ -281,22 +479,38 @@ function bindDayNav() {
 /* ---------- main render ---------- */
 async function renderNature() {
   const loc = nLoc();
-  $('n-loc').textContent = `📍 ${loc.src}: ${loc.lat.toFixed(3)}, ${loc.lon.toFixed(3)}`;
-  ['weather', 'astro', 'fish'].forEach(t => {
+  const me = nLocMe();
+  $('n-loc').innerHTML = `<select id="n-place" class="n-place">
+      <option value="">📍 ${esc(me.src)}</option>
+      ${state.points.map(p => `<option value="${p.id}" ${p.id === N.place ? 'selected' : ''}>🚩 ${esc(p.name)}</option>`).join('')}
+    </select> <span class="muted small">${loc.lat.toFixed(3)}, ${loc.lon.toFixed(3)}</span>`;
+  $('n-place').onchange = (e) => {
+    N.place = e.target.value || null; renderNature();
+    fetchWeather(false).then(() => { if (N.tab === 'weather') renderNature(); });
+  };
+  ['weather', 'astro', 'fish', 'log'].forEach(t => {
     $('ntab-' + t).classList.toggle('hidden', t !== N.tab);
     if (t !== N.tab) $('ntab-' + t).innerHTML = '';
   });
   document.querySelectorAll('.ntab').forEach(b => b.classList.toggle('active', b.dataset.ntab === N.tab));
-  if (N.tab === 'weather') renderWeather($('ntab-weather'), await DB.get('kv', 'weather'));
+  if (N.tab === 'weather') renderWeather($('ntab-weather'), await DB.get('kv', loc.key));
   else if (N.tab === 'astro') renderAstro($('ntab-astro'));
+  else if (N.tab === 'log') window.renderFishLog($('ntab-log'));
   else renderFish($('ntab-fish'));
 }
 
-$('btn-nature').onclick = () => {
-  const open = $('nature').classList.contains('hidden');
+function openNature(placeId) {
   ['sheet', 'settings'].forEach(id => $(id).classList.add('hidden'));
-  $('nature').classList.toggle('hidden', !open);
-  if (open) { renderNature(); fetchWeather(false).then(() => { if (N.tab === 'weather') renderNature(); }); }
+  $('nature').classList.remove('hidden');
+  N.place = placeId || null;
+  renderNature();
+  fetchWeather(false).then(() => { if (N.tab === 'weather') renderNature(); prefetchPoints(); });
+}
+window.openNatureFor = (id) => { if (typeof popup !== 'undefined' && popup) popup.remove(); openNature(id); };
+$('btn-nature').onclick = () => {
+  if (!$('nature').classList.contains('hidden')) { $('nature').classList.add('hidden'); return; }
+  openNature(null);
 };
+window.addEventListener('online', () => prefetchPoints());
 document.querySelectorAll('.ntab').forEach(b => b.onclick = () => { N.tab = b.dataset.ntab; renderNature(); });
 document.querySelector('[data-close="nature"]').onclick = () => $('nature').classList.add('hidden');
